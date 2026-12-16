@@ -8,7 +8,7 @@
 // (background forms, contract to sign, inventory return, Pay Link, payment page, guest call) — gets the full app from the
 // wmam-app server function instead, which hands it out only after checking the sign-in or the link with the database.
 (function(){
-  var REF = 'eyryqzlxnsvhhjwutqpd', V = '2026.12.16.0123', BASE = 'https://' + REF + '.supabase.co', KEY = 'sb-' + REF + '-auth-token';
+  var REF = 'eyryqzlxnsvhhjwutqpd', V = '2026.12.16.0124', BASE = 'https://' + REF + '.supabase.co', KEY = 'sb-' + REF + '-auth-token';
   var SKIP = 'wmam_app_skip';
   try{ if(sessionStorage.getItem(SKIP)){ sessionStorage.removeItem(SKIP); return; } }catch(e){}
   if(/[?&]app=calvin\b/.test(location.search)) return;
@@ -2782,7 +2782,7 @@ try{ var PROG_GOALS = {
 ;
 var OWNER_ID = 1;
 ;
-var BUILD_VERSION = '2026.12.16.0123';
+var BUILD_VERSION = '2026.12.16.0124';
 ;
 try{ if(typeof window !== 'undefined') window.BUILD_VERSION = BUILD_VERSION;
 }catch(_e){ console.warn('[public page]', _e && _e.message); }
@@ -3189,26 +3189,7 @@ var PROG_NEXT_ID = 10;
 ;
 var CAMP_NEXT_ID = 20;
 ;
-function loadPrograms(){
-  try{
-    var s=localStorage.getItem('wmam_programs');
-    if(s){
-      var d=JSON.parse(s);
-      if(d.programs&&d.programs.length) WMAM_PROGRAMS=d.programs;
-      if(d.campaigns&&d.campaigns.length) WMAM_CAMPAIGNS=d.campaigns;
-      if(d.progNextId) PROG_NEXT_ID=d.progNextId;
-      if(d.campNextId) CAMP_NEXT_ID=d.campNextId;
-    }
-  }catch(e){}
-  // Calvin 2026-06-03: default-fill requiresBgCheck if missing on a campaign.
-  // Lifeline campaigns default ON (compliance requirement). Everyone else defaults OFF.
-  // This runs on every load so adding new fields to existing data is safe.
-  WMAM_CAMPAIGNS.forEach(function(c){
-    if(typeof c.requiresBgCheck === 'undefined'){
-      c.requiresBgCheck = (c.programId === 'prog-lifeline');
-    }
-  });
-}
+var _wmamProgBase = null;
 ;
 function loadCampaignDocs(){ loadPrograms(); }
 ;
@@ -5406,6 +5387,26 @@ function initSupabase(){
   if(typeof supabase !== 'undefined' && supabase.createClient){
     supaClient = supabase.createClient(SUPA_URL, SUPA_KEY, { global: { headers: { 'x-wmam-build': (typeof BUILD_VERSION!=='undefined' ? BUILD_VERSION : '') } } });
     console.log('Supabase connected');
+    // Calvin 2026-12-16: every company list read remembers its version; every save sends it back (base_rev). If the list
+    // changed since this page read it, the server merges only this person's changes instead of overwriting everyone else's.
+    try{ (function(){
+      var REV = window._wmamSetRev = window._wmamSetRev || {};
+      var note = function(d){ (Array.isArray(d) ? d : (d ? [d] : [])).forEach(function(row){ if(row && row.key != null && row.rev != null) REV[row.key] = +row.rev; }); };
+      window._wmamNoteSettingRevs = note;
+      var hook = function(f){ if(!f || typeof f.then !== 'function' || f._wmamRevHook) return f; f._wmamRevHook = 1; var ot = f.then;
+        f.then = function(a, b){ return ot.call(f, function(r){ try{ note(r && r.data); }catch(e){} return a ? a(r) : r; }, b); }; return f; };
+      var has = function(c, col){ return new RegExp('(^|,)\\s*' + col + '\\s*(,|$)').test(c); };
+      var of = supaClient.from.bind(supaClient);
+      supaClient.from = function(table){ var q = of(table); if(table !== 'app_settings' || !q) return q;
+        var os = q.select, ou = q.upsert;
+        if(typeof os === 'function') q.select = function(cols, opts){ var c = cols == null ? '*' : String(cols);
+          if(c !== '*' && has(c, 'value')){ if(!has(c, 'rev')) c += ',rev'; if(!has(c, 'key')) c += ',key'; }
+          return hook(os.call(q, c, opts)); };
+        if(typeof ou === 'function') q.upsert = function(v, o){
+          var add = function(row){ return (row && typeof row === 'object' && row.key != null && REV[row.key] != null && row.base_rev == null) ? Object.assign({}, row, { base_rev:REV[row.key] }) : row; };
+          return ou.call(q, Array.isArray(v) ? v.map(add) : add(v), o); };
+        return q; };
+    })(); }catch(e){ console.warn('[settings versions]', e); }
     // v2026.09.28 LOCKDOWN: passwords were removed from this file. Guarantee
     // that no save can ever overwrite a real password in Supabase with a blank
     // one (e.g. if the offline fallback roster is ever saved). Empty/missing
@@ -5602,7 +5603,7 @@ async function loadFromSupabase(){
         var ownerRecord = DB.agents.find(function(a){ return a && a.role === 'owner'; });
         var rawOwnerRow = ownerRecord ? agents.find(function(a){ return a && a.id === ownerRecord.id; }) : null;
         var cfg = rawOwnerRow ? _unpackWmamConfig(rawOwnerRow) : null;
-        if(cfg && cfg.programs && Array.isArray(cfg.programs) && cfg.programs.length){
+        if(cfg && cfg.programs && Array.isArray(cfg.programs) && cfg.programs.length && !(typeof _wmamProgBase !== 'undefined' && _wmamProgBase)){   // 2026-12-16: never over the server list
           // Use the merge rule: if local has more entries (Calvin added
           // since last save), keep local; if cloud has more (other
           // device added), adopt cloud. Compare by length+ids.
@@ -5924,6 +5925,9 @@ async function loadFromSupabase(){
           // always the source of truth for "what Calvin did most
           // recently"; cloud reads are additive only.
           var wp2 = JSON.parse(s.value);
+          // Calvin 2026-12-16: signed in, the company list REPLACES this computer's copy (no more keeping old local entries).
+          // Only the public visitor copy (names only, marked _pub) still goes through the old merge below.
+          if(wp2 && Array.isArray(wp2.campaigns) && wp2.campaigns.length && !wp2.campaigns.some(function(c){ return c && c._pub; }) && typeof _wmamProgsApply === 'function' && _wmamProgsApply(wp2)){ wp2 = null; }
           if(wp2 && wp2.programs && wp2.programs.length){
             var localProgIds = (WMAM_PROGRAMS||[]).map(function(p){return p && p.id;});
             wp2.programs.forEach(function(p){
